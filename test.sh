@@ -78,4 +78,38 @@ if command -v strip >/dev/null 2>&1; then
     cp "$dir/coact" "$dir/coact-stripped" && strip "$dir/coact-stripped"
     sel 'coact-stripped bil' '';     has "marker survives strip" '0:coact-stripped billing .'
 fi
+out=$(printf '%s\t%s\t0\tcoact bil\t\n%s\t%s\t0\tcoact lock --lines \t\n' \
+    "$PWD" "$dir:$PATH" "$PWD" "$dir:$PATH" | "$dir/splash" --serve)
+                                     has "serve mode handles multiple requests" '0\tcoact billing '
+                                     has "serve mode returns hints" '3\t<START-END>'
+
+# Embedded v2 spec: no splash.c linked in, binary must NEVER be executed.
+cat > "$dir/v2.c" <<'EOF'
+#include "splash.h"
+#include <stdio.h>
+SPLASH_SPEC(
+    "splash\t2\n"
+    "cmd\tname=v2\thelp=Zero-exec test\n"
+    "opt\tname=--version\thelp=Show version\tends=1\n"
+    "cmd\tname=v2 bake\thelp=Bake a pie\n"
+    "opt\tname=--temp\tvalue=DEG\ttype=number\thelp=Oven temp\trequired=1\n"
+    "opt\tname=--gas\tgroup=heat\thelp=Gas oven\n"
+    "opt\tname=--wood\tgroup=heat\thelp=Wood oven\n"
+    "arg\tname=FLAVOR\trequired=1\thelp=Pie flavor\n"
+    "val\ttext=apple\n"
+    "val\ttext=cherry\n"
+    "end\n"
+);
+int main(void) { puts("SHOULD_NEVER_EXEC"); return 99; }
+EOF
+$CC -std=c99 -Wall -Wextra -Werror $CFLAGS -I. -o "$dir/v2" "$dir/v2.c" || exit 1
+sel 'v2 ba' '';                      has "v2 embedded spec completes cmd without exec" '0:v2 bake .'
+                                     hasnt "v2 binary never ran" 'SHOULD_NEVER_EXEC'
+sel 'v2 bake ap' '';                 has "v2 embedded spec completes val" '0:v2 bake apple .'
+sel 'v2 bake --temp ' '';            has "v2 embedded spec shows hint" '3:<DEG>  Oven temp.'
+sel 'v2 bake --gas --wo' '';         has "v2 embedded spec enforces group mutex" '2:.'
+if command -v strip >/dev/null 2>&1; then
+    cp "$dir/v2" "$dir/v2-stripped" && strip "$dir/v2-stripped"
+    sel 'v2-stripped ba' '';         has "v2 embedded spec survives strip" '0:v2-stripped bake .'
+fi
 exit $bad

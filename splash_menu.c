@@ -90,12 +90,13 @@ static void split(const char *s, words *o, int stop)
     }
 }
 
-static void print_quoted(const char *s)
+static char empty_word[] = "";
+
+static void free_words(words *o)
 {
-    if (!strpbrk(s, " \t\n'\"\\$`;|&()<>*?[]{}!#~")) { fputs(s, stdout); return; }
-    putchar('\'');
-    for (; *s; s++) if (*s == '\'') fputs("'\\''", stdout); else putchar(*s);
-    putchar('\'');
+    for (int i = 0; i < o->n; i++)
+        if (o->w[i] && o->w[i] != empty_word) free(o->w[i]);
+    o->n = 0;
 }
 
 static int find_program(const char *name, char *out, size_t size)
@@ -114,22 +115,67 @@ static int find_program(const char *name, char *out, size_t size)
 
 /* ---- the list ---- */
 
-enum { ITEM_INSERT = 0, ITEM_ARG_SHELL, ITEM_ARG_HINT };
+enum { ITEM_INSERT = 0, ITEM_CMD, ITEM_ARG_SHELL, ITEM_ARG_HINT };
 
 typedef struct {
     const char *text, *label, *help, *abbr;
     char *preview;
     int kind;
-    int is_cmd;
     int space;          /* add a space after it */
     int missing;
 } item;
+
+typedef struct { char *p; size_t len, cap; } sbuf;
 
 static item *items;
 static int nitems;
 static const char *g_path;
 static char **g_words;
 static int g_nwords, g_cur, g_limit;
+
+static void sbuf_put(sbuf *b, const char *s, size_t n)
+{
+    if (b->len + n + 1 > b->cap) {
+        size_t need = b->len + n + 1;
+        b->cap = b->cap ? b->cap * 2 : 256;
+        while (b->cap < need) b->cap *= 2;
+        b->p = realloc(b->p, b->cap);
+        if (!b->p) _exit(CANCEL);
+    }
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = 0;
+}
+
+static void sbuf_str(sbuf *b, const char *s) { sbuf_put(b, s, strlen(s)); }
+
+static void sbuf_quoted(sbuf *b, const char *s)
+{
+    if (!strpbrk(s, " \t\n'\"\\$`;|&()<>*?[]{}!#~")) { sbuf_str(b, s); return; }
+    sbuf_put(b, "'", 1);
+    for (; *s; s++) {
+        if (*s == '\'') sbuf_str(b, "'\\''");
+        else sbuf_put(b, s, 1);
+    }
+    sbuf_put(b, "'", 1);
+}
+
+static void free_items(void)
+{
+    for (int i = 0; i < nitems; i++) {
+        if (items[i].label != items[i].text) free((char *)items[i].label);
+        if (items[i].preview && items[i].preview[0]) free(items[i].preview);
+    }
+    free(items);
+    items = NULL;
+    nitems = 0;
+}
+
+static void sbuf_sep(sbuf *b, const char *s)
+{
+    if (b->len) sbuf_put(b, "\t", 1);
+    sbuf_str(b, s);
+}
 
 static int starts(const char *s, const char *with)
 {
@@ -169,7 +215,7 @@ static char *fmt_opt_label(const splash_answer *a, const splash_record *r, const
 }
 
 static void add(const splash_answer *a, const splash_record *r,
-                const char *text, const char *label, int kind, int is_cmd, int space)
+                const char *text, const char *label, int kind, int space)
 {
     item *i = &items[nitems++];
     if (!text) { nitems--; return; }
@@ -178,7 +224,6 @@ static void add(const splash_answer *a, const splash_record *r,
     i->help = splash_get(r, "help");
     i->abbr = splash_get(r, "abbr");
     i->kind = kind;
-    i->is_cmd = is_cmd;
     i->space = space;
     i->missing = splash_is_missing(a, r);
 }
@@ -192,9 +237,9 @@ static void collect(const splash_answer *a, const char *want, const char *typed,
     for (int i = 0; i < a->nrec; i++) {
         const splash_record *r = &a->rec[i];
         const char *t = splash_get(r, "text"), *n = splash_get(r, "name");
-        if (!strcmp(r->type, "val") && starts(t, typed)) { add(a, r, t, t, ITEM_INSERT, 0, 1); nvals++; }
+        if (!strcmp(r->type, "val") && starts(t, typed)) { add(a, r, t, t, ITEM_INSERT, 1); nvals++; }
         if (!strcmp(r->type, "cmd") && !strcmp(want, "cmd") && starts(n, typed))
-            add(a, r, n, n, ITEM_INSERT, 1, 1);
+            add(a, r, n, n, ITEM_CMD, 1);
     }
     if (!strcmp(want, "value") || !strcmp(want, "none")) return;
     if (!*typed && nvals == 0 && (!strcmp(want, "arg") || !strcmp(want, "cmd"))) {
@@ -205,7 +250,7 @@ static void collect(const splash_answer *a, const char *want, const char *typed,
             if (strcmp(r->type, "arg") || !n || !splash_is_valid(a, r)) continue;
             kind = t && (!strcmp(t, "file") || !strcmp(t, "dir") || !strcmp(t, "command"))
                  ? ITEM_ARG_SHELL : ITEM_ARG_HINT;
-            add(a, r, n, fmt_arg_label(a, r, n), kind, 0, 0);
+            add(a, r, n, fmt_arg_label(a, r, n), kind, 0);
         }
     }
     if (no_opts) return;
@@ -213,30 +258,9 @@ static void collect(const splash_answer *a, const char *want, const char *typed,
         const splash_record *r = &a->rec[i];
         const char *n = splash_get(r, "name"), *b = splash_get(r, "abbr");
         if (strcmp(r->type, "opt") || !splash_is_valid(a, r)) continue;
-        if (starts(n, typed)) add(a, r, n, fmt_opt_label(a, r, n), ITEM_INSERT, 0, 1);
-        else if (starts(b, typed)) add(a, r, b, fmt_opt_label(a, r, b), ITEM_INSERT, 0, 1);
+        if (starts(n, typed)) add(a, r, n, fmt_opt_label(a, r, n), ITEM_INSERT, 1);
+        else if (starts(b, typed)) add(a, r, b, fmt_opt_label(a, r, b), ITEM_INSERT, 1);
     }
-}
-
-static void sbuf_add(char **buf, size_t *len, size_t *cap, const char *s)
-{
-    size_t n = strlen(s);
-    if (*len + n + 1 > *cap) {
-        size_t need = *len + n + 1;
-        *cap = *cap ? *cap * 2 : 256;
-        while (*cap < need) *cap *= 2;
-        *buf = realloc(*buf, *cap);
-        if (!*buf) _exit(CANCEL);
-    }
-    memcpy(*buf + *len, s, n);
-    *len += n;
-    (*buf)[*len] = 0;
-}
-
-static void sbuf_sep(char **buf, size_t *len, size_t *cap, const char *s)
-{
-    if (*len) sbuf_add(buf, len, cap, "\t");
-    sbuf_add(buf, len, cap, s);
 }
 
 /* Lazily query the binary for the highlighted subcommand's own subcommands, args and options. */
@@ -247,10 +271,9 @@ static const char *get_preview(int idx)
     splash_answer pa;
     const char *want, *what;
     int no_opts, nvals = 0, req_val = 1;
-    char *buf = NULL;
-    size_t len = 0, cap = 0;
+    sbuf b = {0};
 
-    if (!items[idx].is_cmd || !g_path) return NULL;
+    if (items[idx].kind != ITEM_CMD || !g_path) return NULL;
     if (items[idx].preview) return items[idx].preview[0] ? items[idx].preview : NULL;
     if (g_nwords + 1 >= 2 * MAX_WORDS) { items[idx].preview = empty; return NULL; }
 
@@ -270,7 +293,7 @@ static const char *get_preview(int idx)
     if (want && !strcmp(want, "cmd")) {
         for (int i = 0; i < pa.nrec; i++) {
             const char *n = splash_get(&pa.rec[i], "name");
-            if (!strcmp(pa.rec[i].type, "cmd") && n) sbuf_sep(&buf, &len, &cap, n);
+            if (!strcmp(pa.rec[i].type, "cmd") && n) sbuf_sep(&b, n);
         }
     }
     for (int i = 0; i < pa.nrec; i++) {
@@ -281,22 +304,22 @@ static const char *get_preview(int idx)
         }
     }
     if (nvals > 0) {
-        if (len) sbuf_add(&buf, &len, &cap, "\t");
-        sbuf_add(&buf, &len, &cap, req_val ? "<" : "[");
+        if (b.len) sbuf_put(&b, "\t", 1);
+        sbuf_put(&b, req_val ? "<" : "[", 1);
         for (int i = 0, first = 1; i < pa.nrec; i++) {
             const char *t = splash_get(&pa.rec[i], "text");
             if (strcmp(pa.rec[i].type, "val") || !t) continue;
-            if (!first) sbuf_add(&buf, &len, &cap, "|");
-            sbuf_add(&buf, &len, &cap, t);
+            if (!first) sbuf_put(&b, "|", 1);
+            sbuf_str(&b, t);
             first = 0;
         }
-        sbuf_add(&buf, &len, &cap, req_val ? ">" : "]");
+        sbuf_put(&b, req_val ? ">" : "]", 1);
     } else if (want && (!strcmp(want, "arg") || !strcmp(want, "cmd"))) {
         for (int i = 0; i < pa.nrec; i++) {
             const char *n = splash_get(&pa.rec[i], "name");
             if (strcmp(pa.rec[i].type, "arg") || !n || !splash_is_valid(&pa, &pa.rec[i])) continue;
             char *lbl = fmt_arg_label(&pa, &pa.rec[i], n);
-            sbuf_sep(&buf, &len, &cap, lbl);
+            sbuf_sep(&b, lbl);
             free(lbl);
         }
     }
@@ -307,12 +330,12 @@ static const char *get_preview(int idx)
             if (!n) n = splash_get(&pa.rec[i], "abbr");
             if (!n) continue;
             char *lbl = fmt_opt_label(&pa, &pa.rec[i], n);
-            sbuf_sep(&buf, &len, &cap, lbl);
+            sbuf_sep(&b, lbl);
             free(lbl);
         }
     }
     splash_free(&pa);
-    items[idx].preview = buf ? buf : empty;
+    items[idx].preview = b.p ? b.p : empty;
     return items[idx].preview[0] ? items[idx].preview : NULL;
 }
 
@@ -321,8 +344,7 @@ static const char *get_preview(int idx)
 static int tty = -1;
 static struct termios before;
 static int columns, room, drawn;
-static char *fbuf;
-static size_t flen, fcap;
+static sbuf frame;
 
 static void write_all(int fd, const char *s, size_t len)
 {
@@ -335,33 +357,22 @@ static void write_all(int fd, const char *s, size_t len)
     }
 }
 
-static void frame_put(const char *s, size_t n)
-{
-    if (flen + n > fcap) {
-        size_t need = flen + n;
-        fcap = fcap ? fcap * 2 : 4096;
-        while (fcap < need) fcap *= 2;
-        fbuf = realloc(fbuf, fcap);
-        if (!fbuf) _exit(CANCEL);
-    }
-    memcpy(fbuf + flen, s, n);
-    flen += n;
-}
-
-static void frame_out(const char *s) { frame_put(s, strlen(s)); }
+static void frame_out(const char *s) { sbuf_str(&frame, s); }
 
 static void frame_flush(void)
 {
-    write_all(tty, fbuf, flen);
-    flen = 0;
+    write_all(tty, frame.p, frame.len);
+    frame.len = 0;
 }
 
-static int width(const char *s)
+static int width_n(const char *s, size_t n)
 {
-    int n = 0;
-    for (; *s; s++) n += ((unsigned char)*s & 0xc0) != 0x80;
-    return n;
+    int w = 0;
+    for (size_t i = 0; i < n; i++) w += ((unsigned char)s[i] & 0xc0) != 0x80;
+    return w;
 }
+
+static int width(const char *s) { return width_n(s, strlen(s)); }
 
 /* Append at most max characters from s[0..blen) to the frame buffer. */
 static int frame_cut_n(const char *s, size_t blen, int max)
@@ -374,7 +385,7 @@ static int frame_cut_n(const char *s, size_t blen, int max)
         for (e++; e < lim && ((unsigned char)*e & 0xc0) == 0x80; e++) {}
         n++;
     }
-    frame_put(s, (size_t)(e - s));
+    sbuf_put(&frame, s, (size_t)(e - s));
     return n;
 }
 
@@ -384,20 +395,31 @@ static int frame_cut(const char *s, int max)
     return frame_cut_n(s, strlen(s), max);
 }
 
-static int preview_lines(const char *prev)
+/* Measure (emit=0) or draw (emit=1) tab-separated preview tokens wrapped between items. */
+static int render_preview(const char *prev, int max_rows, int emit)
 {
-    int n = 0, at = 0;
-    if (!prev || !*prev) return 0;
+    int row = 0, col = 0;
+    if (!prev || !*prev || max_rows <= 0) return 0;
+    if (emit) frame_out("\n\r");
     while (*prev) {
         const char *sep = strchr(prev, '\t');
         size_t blen = sep ? (size_t)(sep - prev) : strlen(prev);
-        int w = 0;
-        for (size_t i = 0; i < blen; i++) w += ((unsigned char)prev[i] & 0xc0) != 0x80;
-        if (at && at + w + 2 > columns - 1) { n++; at = 0; }
-        at += w + 2;
+        int w = width_n(prev, blen);
+        if (col && col + w + 2 > columns - 1) {
+            if (++row >= max_rows) return max_rows;
+            if (emit) frame_out("\n\r");
+            col = 0;
+        }
+        if (emit) {
+            col += frame_cut(" ", columns - 1 - col);
+            col += frame_cut_n(prev, blen, columns - 1 - col);
+            col += frame_cut(" ", columns - 1 - col);
+        } else {
+            col += w + 2;
+        }
         prev += blen + (sep != NULL);
     }
-    return n + 1;
+    return row + 1;
 }
 
 static void size(void)
@@ -410,20 +432,24 @@ static void size(void)
     if (columns < 4) columns = 4;
 }
 
-static void erase(void)
-{
-    const char seq[] = "\033[?2026h\0337\n\r\033[J\0338\033[?2026l";
-    write_all(tty, seq, sizeof seq - 1);
-}
+static const char erase_seq[] = "\033[?2026h\0337\n\r\033[J\0338\033[?2026l";
+
+static void erase(void) { write_all(tty, erase_seq, sizeof erase_seq - 1); }
 
 static void erase_tty(void)
 {
     int fd = open("/dev/tty", O_WRONLY | O_CLOEXEC);
     if (fd >= 0) {
-        const char seq[] = "\033[?2026h\0337\n\r\033[J\0338\033[?2026l";
-        if (write(fd, seq, sizeof seq - 1) < 0) {}
+        if (write(fd, erase_seq, sizeof erase_seq - 1) < 0) {}
         close(fd);
     }
+    drawn = 0;
+}
+
+static int bail(int again)
+{
+    if (again) erase_tty();
+    return again ? NO_MATCH : NOT_OURS;
 }
 
 /* A plain line feed keeps the column, because output processing is off. So this
@@ -445,10 +471,8 @@ static void draw(int sel)
     int has_desc = ((items[sel].help && *items[sel].help)
                     || (items[sel].abbr && strcmp(items[sel].abbr, items[sel].text))
                     || items[sel].missing) && room > 3;
-    int prev_rows = prev && *prev && room > 4 ? preview_lines(prev) : 0;
     int max_prev = room - 2 - has_desc;
-    if (max_prev < 0) max_prev = 0;
-    if (prev_rows > max_prev) prev_rows = max_prev;
+    int prev_rows = room > 4 ? render_preview(prev, max_prev, 0) : 0;
     int extra = prev_rows + has_desc;
     int at = 0, n = 0, max = room - 1 - extra, first = 0, shown, col = 0;
     if (!line) _exit(CANCEL);
@@ -462,7 +486,7 @@ static void draw(int sel)
     n++;
     if (line[sel] >= max) first = line[sel] - max + 1;
     shown = n - first < max ? n - first : max;
-    flen = 0;
+    frame.len = 0;
     frame_out("\033[?2026h");
     make_space(shown + extra);
     frame_out("\0337\n\r\033[J");
@@ -475,27 +499,7 @@ static void draw(int sel)
         col += frame_cut(" ", columns - 1 - col);
         frame_out("\033[0m");
     }
-    if (prev_rows > 0) {
-        const char *p = prev;
-        int row = 0, pcol = 0;
-        frame_out("\n\r");
-        while (*p) {
-            const char *sep = strchr(p, '\t');
-            size_t blen = sep ? (size_t)(sep - p) : strlen(p);
-            int w = 0;
-            for (size_t i = 0; i < blen; i++) w += ((unsigned char)p[i] & 0xc0) != 0x80;
-            if (pcol && pcol + w + 2 > columns - 1) {
-                row++;
-                if (row >= prev_rows) break;
-                frame_out("\n\r");
-                pcol = 0;
-            }
-            pcol += frame_cut(" ", columns - 1 - pcol);
-            pcol += frame_cut_n(p, blen, columns - 1 - pcol);
-            pcol += frame_cut(" ", columns - 1 - pcol);
-            p += blen + (sep != NULL);
-        }
-    }
+    if (prev_rows > 0) render_preview(prev, prev_rows, 1);
     if (has_desc) {
         int left = columns - 1;
         frame_out("\n\r");
@@ -551,6 +555,7 @@ static int read_key(void)
     if (c != 27) return c;
     if (!more_soon()) return K_ESC;     /* a lone Esc */
     c = key();
+    if (c == 127 || c == 8) return 23;  /* Option+Backspace -> delete word */
     if (c != '[' && c != 'O') return K_OTHER;
     do c = key(); while (c != -1 && (c < 0x40 || c > 0x7e));
     if (c == 'Z' || c == 'D' || c == 'A') return K_PREV;
@@ -558,14 +563,20 @@ static int read_key(void)
     return K_OTHER;
 }
 
-/* Returns the chosen item, -1 for cancel, or -2 with *typed set. */
+static int serving;
+
+/* Returns the chosen item, -1 for cancel, -2 with *typed set, or -3 if no tty. */
 static int choose(int *typed)
 {
     struct termios t;
     int sel = 0, result;
     tty = open("/dev/tty", O_RDWR | O_CLOEXEC);
-    if (tty < 0 || tcgetattr(tty, &before)) exit(NOT_OURS);
-    signal(SIGTERM, quit); signal(SIGHUP, quit); signal(SIGINT, quit);
+    if (tty < 0 || tcgetattr(tty, &before)) {
+        if (tty >= 0) { close(tty); tty = -1; }
+        return -3;
+    }
+    signal(SIGTERM, quit); signal(SIGHUP, quit);
+    if (!serving) signal(SIGINT, quit);
     t = before;
     t.c_lflag &= ~(tcflag_t)(ICANON | ECHO | ISIG | IEXTEN);
     t.c_iflag &= ~(tcflag_t)(ICRNL | IXON);
@@ -581,37 +592,36 @@ static int choose(int *typed)
         else if (k == K_PREV) sel = (sel + nitems - 1) % nitems;
         else if (k == '\r' || k == '\n') { result = sel; break; }
         else if (k == K_ESC) { result = -1; break; }
-        else if (k == 127 || k == 8 || (k >= 32 && k < 256)) { *typed = k; result = -2; break; }
+        else if (k == 127 || k == 8 || k == 21 || k == 23 || (k >= 32 && k < 256)) {
+            *typed = k; result = -2; break;
+        }
     }
-    if (result != -2) erase();
+    if (result != -2) { erase(); drawn = 0; }
     restore();
+    close(tty);
+    tty = -1;
     return result;
 }
 
-/* ---- main ---- */
+/* ---- handling a request ---- */
 
-int main(int argc, char **argv)
+static int handle(int again, const char *left, const char *right, sbuf *out)
 {
-    static words l, r;
-    static char path[PATH_MAX];
-    static char empty[] = "";
-    splash_answer a;
+    words l, r;
+    char path[PATH_MAX];
+    splash_answer a = {0};
     const splash_record *at, *slot = NULL;
-    const char *left, *right, *want, *what, *typed, *type, *cur;
+    const char *want, *what, *typed, *type, *cur;
     char *all[2 * MAX_WORDS];
-    int again = 0, i = 1, n, c, base = 0, from, limit, pick, ch = 0;
+    int i, n, c, base = 0, from, limit, pick, ch = 0, code;
 
-    if (i < argc && !strcmp(argv[i], "--again")) { again = 1; i++; }
-    if (argc - i != 3 || strcmp(argv[i], "--")) {
-        fputs("usage: splash [--again] -- LEFT RIGHT\n", stderr);
-        return NOT_OURS;
-    }
-    left = argv[i + 1]; right = argv[i + 2];
+    if (!again) drawn = 0;
+    out->len = 0;
     split(left, &l, 0);
     split(right, &r, 1);
-    if (l.odd || l.n == 0) { if (again) erase_tty(); return again ? NO_MATCH : NOT_OURS; }
-    if (!l.open_word) { l.start[l.n] = strlen(left); l.w[l.n++] = empty; }
-    if (l.n < 2) { if (again) erase_tty(); return again ? NO_MATCH : NOT_OURS; } /* still typing the program */
+    if (l.odd || l.n == 0) { code = bail(again); goto done; }
+    if (!l.open_word) { l.start[l.n] = strlen(left); l.w[l.n++] = empty_word; }
+    if (l.n < 2) { code = bail(again); goto done; } /* still typing the program */
     limit = getenv("SPLASH_TIMEOUT_MS") ? atoi(getenv("SPLASH_TIMEOUT_MS")) : 0;
     if (limit <= 0) limit = 250;
 
@@ -624,8 +634,8 @@ int main(int argc, char **argv)
         for (; i < r.n; i++) all[n++] = r.w[i];
         if (c < 1 || !find_program(all[0], path, sizeof path) || !splash_has_marker(path)
             || splash_ask(path, all, n, c, limit, &a)) {
-            if (again) erase_tty();
-            return again ? NO_MATCH : NOT_OURS;
+            code = bail(again);
+            goto done;
         }
         at = &a.rec[0];
         i = splash_num(at, "rest");
@@ -637,7 +647,7 @@ int main(int argc, char **argv)
     cur = l.w[l.n - 1];
     want = splash_get(at, "want"); what = splash_get(at, "for");
     from = splash_num(at, "from");
-    if (!want || from < 0 || (size_t)from > strlen(cur)) { if (again) erase_tty(); return again ? NO_MATCH : NOT_OURS; }
+    if (!want || from < 0 || (size_t)from > strlen(cur)) { code = bail(again); goto done; }
     typed = cur + from;
     for (i = 0; what && i < a.nrec; i++) {
         const char *name = splash_get(&a.rec[i], "name");
@@ -646,8 +656,8 @@ int main(int argc, char **argv)
     }
     type = slot ? splash_get(slot, "type") : NULL;
     if (!strcmp(want, "value") && type && (!strcmp(type, "file") || !strcmp(type, "dir"))) {
-        if (again) erase_tty();
-        return again ? NO_MATCH : NOT_OURS;     /* the shell is better at paths */
+        code = bail(again);                     /* the shell is better at paths */
+        goto done;
     }
 
     /* A unique whole command with no space yet: go straight on to what follows it. */
@@ -662,11 +672,13 @@ int main(int argc, char **argv)
         }
         if (exact && matches == 1) {
             char *longer = malloc(strlen(left) + 2);
-            char *args[] = {argv[0], "--again", "--", longer, argv[argc - 1], NULL};
-            if (!longer) return NOT_OURS;
+            if (!longer) { code = NOT_OURS; goto done; }
             sprintf(longer, "%s ", left);
             splash_free(&a);
-            return main(5, args);
+            free_words(&l); free_words(&r);
+            code = handle(1, longer, right, out);
+            free(longer);
+            return code;
         }
     }
 
@@ -679,43 +691,140 @@ int main(int argc, char **argv)
             const char *name = v ? v : what;
             int req = !strcmp(want, "value") || splash_is_missing(&a, slot);
             int many = splash_num(slot, "many");
-            printf(req ? "<%s>%s%s%s" : "[%s%s]%s%s",
-                   name, many ? "..." : "", h ? "  " : "", h ? h : "");
-            return HINT;
+            sbuf_put(out, req ? "<" : "[", 1);
+            sbuf_str(out, name);
+            if (many) sbuf_str(out, "...");
+            sbuf_put(out, req ? ">" : "]", 1);
+            if (h) { sbuf_str(out, "  "); sbuf_str(out, h); }
+            code = HINT;
+            goto done;
         }
-        return again ? NO_MATCH : NOT_OURS;
+        code = again ? NO_MATCH : NOT_OURS;
+        goto done;
     }
     pick = nitems == 1 && *typed && !again ? 0 : choose(&ch);
-    if (pick == -1) return CANCEL;
+    if (pick == -3) { code = NOT_OURS; goto done; }
+    if (pick == -1) { code = CANCEL; goto done; }
     if (pick == -2) {
-        size_t len = strlen(left), floor = l.start[l.n - 1];
+        size_t len = strlen(left);
         if (ch == 127 || ch == 8) {
-            if (len > floor) {
-                while (len > floor && ((unsigned char)left[len - 1] & 0xc0) == 0x80) len--;
-                if (len > floor) len--;
+            if (len > 0) {
+                while (len > 0 && ((unsigned char)left[len - 1] & 0xc0) == 0x80) len--;
+                if (len > 0) len--;
             }
-            fwrite(left, 1, len, stdout);
+            sbuf_put(out, left, len);
+        } else if (ch == 23) {
+            while (len > 0 && (left[len - 1] == ' ' || left[len - 1] == '\t')) len--;
+            while (len > 0 && left[len - 1] != ' ' && left[len - 1] != '\t') len--;
+            sbuf_put(out, left, len);
+        } else if (ch == 21) {
+            /* Ctrl+U: clear line before cursor */
         } else {
-            fwrite(left, 1, len, stdout);
-            putchar(ch);
+            char cch = (char)ch;
+            sbuf_put(out, left, len);
+            sbuf_put(out, &cch, 1);
         }
-        return RETRY;
+        code = RETRY;
+        goto done;
     }
-    if (items[pick].kind == ITEM_ARG_SHELL) return NOT_OURS;
+    if (items[pick].kind == ITEM_ARG_SHELL) { code = NOT_OURS; goto done; }
     if (items[pick].kind == ITEM_ARG_HINT) {
-        printf("%s%s%s", items[pick].label,
-               items[pick].help ? "  " : "", items[pick].help ? items[pick].help : "");
-        return HINT;
+        sbuf_str(out, items[pick].label);
+        if (items[pick].help) { sbuf_str(out, "  "); sbuf_str(out, items[pick].help); }
+        code = HINT;
+        goto done;
     }
     {
         size_t keep = l.start[l.n - 1];
         char *word = malloc((size_t)from + strlen(items[pick].text) + 1);
-        if (!word) return CANCEL;
+        if (!word) { code = CANCEL; goto done; }
         memcpy(word, cur, (size_t)from);
         strcpy(word + from, items[pick].text);
-        fwrite(left, 1, keep, stdout);
-        print_quoted(word);
-        if (items[pick].space && *right != ' ') putchar(' ');
+        sbuf_put(out, left, keep);
+        sbuf_quoted(out, word);
+        if (items[pick].space && *right != ' ') sbuf_put(out, " ", 1);
+        free(word);
     }
-    return USE;
+    code = USE;
+
+done:
+    free_items();
+    splash_free(&a);
+    free_words(&l);
+    free_words(&r);
+    return code;
+}
+
+static void write_escaped(FILE *fp, const char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '\\') fputs("\\\\", fp);
+        else if (c == '\t') fputs("\\t", fp);
+        else if (c == '\n') fputs("\\n", fp);
+        else if (c == '\r') fputs("\\r", fp);
+        else putc((unsigned char)c, fp);
+    }
+}
+
+static int serve(void)
+{
+    char *line = NULL, *last_pwd = NULL, *last_path = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    sbuf out = {0};
+
+    serving = 1;
+    signal(SIGINT, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
+    while ((n = getline(&line, &cap, stdin)) >= 0) {
+        char *f[5], *p = line;
+        int k = 0, code;
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        while (k < 4) {
+            char *tab = strchr(p, '\t');
+            if (!tab) break;
+            *tab = 0;
+            f[k++] = p;
+            p = tab + 1;
+        }
+        if (k < 4) { fputs("2\t\n", stdout); fflush(stdout); continue; }
+        f[4] = p;
+        for (int i = 0; i < 5; i++) splash_unescape(f[i]);
+        if (*f[0] && (!last_pwd || strcmp(last_pwd, f[0]))) {
+            if (chdir(f[0]) == 0) { free(last_pwd); last_pwd = strdup(f[0]); }
+        }
+        if (!last_path || strcmp(last_path, f[1])) {
+            setenv("PATH", f[1], 1);
+            free(last_path);
+            last_path = strdup(f[1]);
+        }
+        code = handle(atoi(f[2]), f[3], f[4], &out);
+        fprintf(stdout, "%d\t", code);
+        if (out.p && out.len) write_escaped(stdout, out.p, out.len);
+        putc('\n', stdout);
+        fflush(stdout);
+    }
+    free(out.p);
+    free(last_pwd);
+    free(last_path);
+    free(line);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    int again = 0, i = 1, code;
+    sbuf out = {0};
+
+    if (argc == 2 && !strcmp(argv[1], "--serve")) return serve();
+    if (i < argc && !strcmp(argv[i], "--again")) { again = 1; i++; }
+    if (argc - i != 3 || strcmp(argv[i], "--")) {
+        fputs("usage: splash [--again] -- LEFT RIGHT\n", stderr);
+        return NOT_OURS;
+    }
+    code = handle(again, argv[i + 1], argv[i + 2], &out);
+    if (out.p && out.len) fwrite(out.p, 1, out.len, stdout);
+    free(out.p);
+    return code;
 }

@@ -34,4 +34,7 @@ int splash_is_valid(const splash_answer *a, const splash_record *r);
 /* Must it still be given? */
 int splash_is_missing(const splash_answer *a, const splash_record *r);
 
+/* Undo \\, \t, \n, \r escapes in place. Returns 0 if control characters appear. */
+int splash_unescape(char *s);
+
 #endif

@@ -117,6 +117,19 @@ typedef struct splash_marker {
     }                                                                         \
     typedef int splash_needs_semicolon_
 
+/* Embed a static splash v2 spec directly in the binary section — no splash.c
+ * runtime or constructor needed. The shell reads it directly from the binary. */
+#define SPLASH_SPEC(text)                                                     \
+    __attribute__((used, aligned(4), section(SPLASH_SECTION)))                \
+    static const struct {                                                     \
+        uint32_t name_size, data_size, type;                                  \
+        char name[8];                                                         \
+        uint32_t version;                                                     \
+        char spec[sizeof(text)];                                              \
+    } splash_spec_ =                                                          \
+        {7, 4 + (uint32_t)(sizeof(text) - 1), 1, "splash", 2, text};          \
+    typedef int splash_spec_needs_semicolon_
+
 #ifdef __cplusplus
 }
 #endif

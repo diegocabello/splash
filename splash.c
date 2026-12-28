@@ -325,6 +325,7 @@ static void answer(splash_ctx *c, const splash_cmd *root)
     number(c, "from", from);
     number(c, "noopts", c->no_opts);
     number(c, "rest", c->rest);
+    number(c, "live", values != NULL);
     put(c, '\n');
     for (d = 0; d < c->depth; d++) {
         raw(c, "in"); field(c, "name", c->path[d]->name); put(c, '\n');

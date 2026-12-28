@@ -102,6 +102,20 @@ For: pail extract --keep, then a space
 
 Some option lines are left out here. The shell does not offer --overwrite, because --keep is in the same group.
 
+## Embedded specs (version 2)
+
+A program can embed its full static command tree directly in the same `__TEXT,__splash` / `.note.splash` section so the shell never has to execute the binary for static completions:
+
+- Header: same 24-byte note header, with `version = 2` and `data_size = 4 + spec_len`.
+- Body: `spec_len` UTF-8 bytes immediately following the header, starting with `splash TAB 2` and ending with `end`.
+- Records use the same tab-separated `key=value` escaping:
+  - `cmd`: `name=<space-separated command path>`, `help`
+  - `opt`: `name`, `abbr`, `help`, `value`, `type`, `group`, `excludes`, `needs`, `required=1`, `many=1`, `inherit=1`, `optional=1`, `ends=1`, `live=1`
+  - `arg`: `name`, `help`, `type`, `group`, `required=1`, `many=1`, `live=1`
+  - `val`: `text`, `help` (attaches to the preceding `opt` or `arg`)
+
+When an `opt` or `arg` has `live=1` and the cursor is completing its value, the shell falls back to the version 1 `SPLASH_REQUEST` execution protocol.
+
 ## Known gaps
 
 - Scripts have nowhere to put the marker yet.
