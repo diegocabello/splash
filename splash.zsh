@@ -21,7 +21,9 @@ if [[ -z $SPLASH_NATIVE ]]; then
     _splash_stop
     coproc command splash --serve 2>/dev/null
     exec {_splash_in}>&p {_splash_out}<&p
+    disown 2>/dev/null
     coproc :
+    disown 2>/dev/null
   }
 
   _splash_esc() {
